@@ -7,9 +7,18 @@ inputs only; the shapes are the ones real decompiler output takes."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from treasure_map.lib.pattern.sink_vocabulary import SAFE_FORMS, arg_ref, is_type_word
+from treasure_map.lib.pattern.sink_vocabulary import (
+    SAFE_FORMS,
+    ArgRef,
+    _is_type_text,
+    arg_ref,
+    format_string_ref,
+    is_type_word,
+)
 
 # (text, form, lead, root, path, cast_type)
 _TABLE = [
@@ -28,6 +37,11 @@ _TABLE = [
     ("(char *)*p", "load", "load", "p", "*p", "char *"),
     ("(uint)n & 0x1f", "arith", "var", "n", None, "uint"),
     ("(Cls *)p_1", "cast", "var", "p_1", None, "Cls *"),
+    ("(Box<int> *)0x40", "const_addr", None, None, None, "Box<int> *"),
+    ("(Box<int>) *ptr", "load", "load", "ptr", "*ptr", "Box<int>"),
+    ("(n) - 1", "arith", "var", "n", None, None),
+    ("(Box<int>) -n", "arith", "var", "n", None, "Box<int>"),
+    ("((Box<int>) (  ))", "none", None, None, None, "Box<int>"),
     ("strlen(src)", "call", "call", "src", None, None),
     ("(size_t)0x40", "literal", None, None, None, "size_t"),
     ("(char *)0x401234", "const_addr", None, None, None, "char *"),
@@ -46,6 +60,70 @@ def test_arg_ref_reads_each_shape(
 ) -> None:
     r = arg_ref(text)
     assert (r.form, r.lead, r.root, r.path, r.cast_type) == (form, lead, root, path, cast), text
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Box<Pair<int, long>, sizeof(x)> *", True),
+        ("A<>B<C> *", True),
+        ("<X>* T", True),  # the leading template leaves a space before the star
+        ("sizeof*", True),  # only a whitespace-delimited sizeof is excluded
+        ("*Box<int>", False),
+        ("<Box<int>>", False),
+        ("Box<int>2", False),
+        ("Box<int>sizeof", False),
+        ("Box<int>>", False),
+        ("Box><int>", False),
+        ("Box<Pair<int>", False),
+        ("Box<int>::value", False),
+    ],
+)
+def test_template_contents_are_opaque_word_separators(text: str, expected: bool) -> None:
+    assert _is_type_text(text) is expected
+
+
+def test_template_cast_in_a_call_preserves_the_outer_type_and_argument() -> None:
+    body = "printf((  Box< Pair<int, long>, 4 >  * ) ( (size_t) p ), n);"
+    assert format_string_ref(body, "printf") == ArgRef(
+        "cast", "p", cast_type="Box< Pair<int, long>, 4 > *", lead="var"
+    )
+    assert format_string_ref('printf((Box<")"> *)p);', "printf") == ArgRef(
+        "cast", "p", cast_type='Box<")"> *', lead="var"
+    )
+    assert format_string_ref("printf((Box<int> *)p", "printf") is None
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_deep_template_casts_are_read_without_rescanning_each_layer(missing: int) -> None:
+    """The call and cast parentheses close even when the outer template does not.
+
+    MUTATION (verified RED): remove one template layer per pass, with or without the last '>'.
+    """
+    depth = 16_384
+    name = "T<" * depth + "int" + ">" * (depth - missing)
+    start = time.process_time()
+    ref = format_string_ref(f"printf(({name} *)p);", "printf")
+    assert time.process_time() - start < 1.0
+    if missing:
+        assert ref == ArgRef("none")
+    else:
+        assert ref == ArgRef("cast", "p", cast_type=name + " *", lead="var")
+
+
+def test_bad_suffix_does_not_retry_partitions_of_the_type_name() -> None:
+    """MUTATION (verified RED): let an identifier backtrack into adjacent identifiers."""
+    start = time.process_time()
+    assert not _is_type_text("A" * 27 + ">")
+    assert time.process_time() - start < 1.0
+
+
+def test_angle_label_with_an_index_does_not_retry_every_angle() -> None:
+    """MUTATION (verified RED): let the label prefix consume angles before the required one."""
+    label = "PTR_" + "T<" * 16_384 + "int" + ">" * 16_384
+    start = time.process_time()
+    assert arg_ref(f"(T<int>){label}[i]") == ArgRef("load", None, label + "[i]", "T<int>", "load")
+    assert time.process_time() - start < 1.0
 
 
 def test_a_symbol_label_with_angles_is_one_atom_not_a_comparison() -> None:

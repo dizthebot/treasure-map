@@ -38,8 +38,7 @@ from dataclasses import dataclass
 from treasure_map.lib.pattern.sink_vocabulary import (
     FORMAT,
     ArgRef,
-    _match_close,
-    _split_cast,
+    _peel_casts,
     arg_ref,
     call_args_at,
     call_offsets,
@@ -234,15 +233,7 @@ _NUMBER_RE = re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b")
 def _strip_leading_casts(text: str) -> str:
     """``text`` without the casts (and whole-text parentheses) it opens with: ``(size_t)sizeof(x)``
     -> ``sizeof(x)``, ``(size_t)0x40`` -> ``0x40``. Nothing else is touched."""
-    t = text.strip()
-    while True:
-        if t.startswith("(") and _match_close(t, 0) == len(t) - 1:
-            t = t[1:-1].strip()
-            continue
-        split = _split_cast(t)
-        if split is None:
-            return t
-        t = split[1]
+    return _peel_casts(text)[1]
 
 
 def _is_sizeof_expr(size: str) -> bool:

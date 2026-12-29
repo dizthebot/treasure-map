@@ -10,6 +10,8 @@ source-length copy, an unrelated clamp) must never be demoted.
 
 from __future__ import annotations
 
+import time
+
 from treasure_map.lib.pattern.sink_vocabulary import COPY
 from treasure_map.lib.reachability.copy_size import (
     _SIZED_COPY,
@@ -30,6 +32,7 @@ from treasure_map.lib.reachability.copy_size import (
     classify_format_size,
     copy_size_form_note,
 )
+from treasure_map.lib.reachability.grader import grade_candidate
 
 # ── provably-bounded lengths: classified + downweighted ─────────────────────────────
 
@@ -504,3 +507,35 @@ def test_sizeof_expr_ignores_only_leading_casts() -> None:
     assert _ccs("memcpy(d,s,sizeof(h) + code);").kind != SIZE_SIZEOF
     assert _ccs("memcpy(d,s,sizeof(h) + n);").kind == SIZE_VARIABLE
     assert _ccs("memcpy(d,s,(size_t)0x40);").kind == SIZE_CONST  # numeric cast -> const
+
+
+def test_template_casts_only_mark_a_bound_when_the_type_is_complete() -> None:
+    """An unreadable template must not turn the following number into a proven bound.
+
+    MUTATION (verified RED): accept a template missing its last angle as a complete type.
+    """
+    for name, copy_kind, cap_kind in (
+        ("Box<Pair<int, long>>", SIZE_CONST, SIZE_CAP_CONST),
+        ("Box<Pair<int, long>", SIZE_UNTRACED, SIZE_UNTRACED),
+    ):
+        size = f"({name})64"
+        body = f"memcpy(d,s,{size});"
+        copy = classify_copy_size(body, "memcpy")
+        cap = classify_format_size(f'snprintf(d,{size},"%s",s);', "snprintf")
+        assert (copy.kind, cap.kind) == (copy_kind, cap_kind)
+        assert copy.size_text == cap.size_text == size
+        verdict = grade_candidate(body, ["memcpy"], "memcpy")
+        assert verdict.status == "unknown"
+        assert verdict.blocking_mechanism == ("const_size" if copy_kind == SIZE_CONST else None)
+        assert copy_size_form_note(cap.kind) is None
+
+
+def test_grouped_template_casts_do_not_rescan_the_length() -> None:
+    """MUTATION (verified RED): rescan each enclosing pair in the length reader."""
+    depth = 2_000
+    size = "( " * depth + "(Box<int>)" * depth + "sizeof(d)" + " )" * depth
+    start = time.process_time()
+    copy = classify_copy_size(f"memcpy(d,s,{size});", "memcpy")
+    assert time.process_time() - start < 1.0
+    assert copy.kind == SIZE_SIZEOF
+    assert copy_size_form_note(copy.kind) == "sizeof_bound"

@@ -691,7 +691,7 @@ _IDENT_FULL_RE = re.compile(r"[A-Za-z_]\w*")
 # A Ghidra symbol label that carries '<' / '>' inside it (a string label made from text holding
 # them): one token, not a comparison, and not a variable.
 _ANGLE_LABEL_RE = re.compile(
-    r"(?:DAT|PTR|s|u|LAB|UNK|FUN|SUB|EXT|switchD|caseD)_[A-Za-z0-9_<>]*[<>][A-Za-z0-9_<>]*"
+    r"(?:DAT|PTR|s|u|LAB|UNK|FUN|SUB|EXT|switchD|caseD)_[A-Za-z0-9_]*[<>][A-Za-z0-9_<>]*"
 )
 _STRING_SEQ_RE = re.compile(r'(?:L?"(?:[^"\\\n]|\\.)*"\s*)+')
 _CHAR_LIT_RE = re.compile(r"L?'(?:[^'\\\n]|\\.)+'")
@@ -700,7 +700,9 @@ _NUMBER_LIT_RE = re.compile(
 )
 _SIZEOF_RE = re.compile(r"sizeof\s*(?:\(.*\)|[A-Za-z_]\w*)", re.DOTALL)
 _COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_TEMPLATE_TYPE_RE = re.compile(r"<[^<>]*>")
+# A word cannot give back a suffix to start another word. Otherwise a bad trailing
+# character makes the matcher try every partition of the preceding identifier.
+_TYPE_TEXT_RE = re.compile(r"(?:[A-Za-z_]\w*+|[\s*]++)+")
 _UNARY = "*&-~!"
 
 
@@ -713,9 +715,9 @@ def _is_literal(t: str) -> bool:
     )
 
 
-def _match_close(t: str, i: int) -> int:
-    """Index of the bracket closing the one opened at ``t[i]``, literals skipped; -1 if none."""
-    depth = 0
+def _match_close(t: str, i: int, closes: dict[int, int] | None = None) -> int:
+    """Index closing t[i], skipping literals, or -1. Optionally record nested pairs too."""
+    opens: list[int] = []
     n = len(t)
     j = i
     while j < n:
@@ -727,11 +729,13 @@ def _match_close(t: str, i: int) -> int:
             j = k + 1
             continue
         if ch in "([{":
-            depth += 1
+            opens.append(j)
         elif ch in ")]}":
-            depth -= 1
-            if depth == 0:
+            opening = opens.pop()
+            if not opens:
                 return j
+            if closes is not None:
+                closes[opening] = j
         j += 1
     return -1
 
@@ -740,34 +744,82 @@ def _is_type_text(inner: str) -> bool:
     """Whether a parenthesised text reads as a type: type words, names, ``*`` and spaces only
     (a C++ template's ``<…>`` allowed), at least one name, not starting with ``*``."""
     s = inner.strip()
-    while _TEMPLATE_TYPE_RE.search(s):
-        s = _TEMPLATE_TYPE_RE.sub(" ", s)
+    if "<" in s:
+        # Each outer template separates words by one space, irrespective of its contents.
+        # Keep the original strip order: even a leading template leaves its separator.
+        parts: list[str] = []
+        depth = start = 0
+        for i, ch in enumerate(s):
+            if ch == "<":
+                if depth == 0:
+                    parts.append(s[start:i])
+                depth += 1
+            elif ch == ">":
+                if depth == 0:
+                    return False
+                depth -= 1
+                if depth == 0:
+                    start = i + 1
+        if depth:
+            return False
+        parts.append(s[start:])
+        s = " ".join(parts)
     if not s or s.startswith("*") or "sizeof" in s.split():
         return False
-    if re.fullmatch(r"(?:[A-Za-z_]\w*|\*|\s)+", s) is None:
-        return False
-    return _IDENT_FULL_RE.search(s) is not None
+    return _TYPE_TEXT_RE.fullmatch(s) is not None and _IDENT_FULL_RE.search(s) is not None
 
 
-def _split_cast(t: str) -> tuple[str, str] | None:
-    """(type text, the rest) when ``t`` opens with a cast ``(T)``, else None. ``(n) - 1`` is not a
-    cast: a single name that is not a type, followed by an operator."""
-    if not t.startswith("("):
-        return None
-    close = _match_close(t, 0)
-    if close <= 0 or close == len(t) - 1:
-        return None
-    inner, rest = t[1:close], t[close + 1 :].lstrip()
-    if not rest or not _is_type_text(inner):
-        return None
-    head = rest[0]
+def _cast_type(inner: str, head: str) -> str | None:
+    """The cast type before an operand starting with head, or None for e.g. (n) - 1."""
     if not (head.isalnum() or head in "_\"'(" or head in _UNARY):
+        return None
+    if not _is_type_text(inner):
         return None
     words = inner.split()
     single_name = len(words) == 1 and "*" not in inner and "<" not in inner
     if single_name and not is_type_word(words[0]) and head in _UNARY:
         return None
-    return " ".join(inner.split()), rest
+    return " ".join(words)
+
+
+def _peel_casts(text: str) -> tuple[str | None, str]:
+    """Return the outermost cast type and the expression inside all leading casts and groups.
+
+    Remember nested bracket pairs on the first scan of each group. Move the bounds instead
+    of copying the remaining expression for each cast or enclosing pair of parentheses.
+    """
+    t = text.strip()
+    if not t.startswith("("):
+        return None, t
+    start, end = 0, len(t)
+    outer: str | None = None
+    closes: dict[int, int] = {}
+    while start < end and t[start] == "(":
+        close = closes.get(start)
+        if close is None:
+            close = _match_close(t, start, closes)
+        if close == -1:
+            break
+        if close == end - 1:
+            start += 1
+            end -= 1
+            while start < end and t[end - 1].isspace():
+                end -= 1
+        else:
+            operand = close + 1
+            while operand < end and t[operand].isspace():
+                operand += 1
+            if operand == end:
+                break
+            cast = _cast_type(t[start + 1 : close], t[operand])
+            if cast is None:
+                break
+            if outer is None:
+                outer = cast
+            start = operand
+        while start < end and t[start].isspace():
+            start += 1
+    return outer, t[start:end]
 
 
 def _top_level_operands(t: str) -> tuple[list[str], int | None] | None:
@@ -901,21 +953,9 @@ def arg_ref(arg_text: str) -> ArgRef:
 def _arg_ref(arg_text: str, depth: int) -> ArgRef:
     if depth > 24:
         return _NONE_REF
-    t = _COMMENT_RE.sub(" ", arg_text).strip()
-    cast_type: str | None = None
-    while True:
-        if not t:
-            return ArgRef("none", cast_type=cast_type)
-        if t.startswith("(") and _match_close(t, 0) == len(t) - 1:
-            t = t[1:-1].strip()
-            continue
-        split = _split_cast(t)
-        if split is not None:
-            if cast_type is None:
-                cast_type = split[0]
-            t = split[1]
-            continue
-        break
+    cast_type, t = _peel_casts(_COMMENT_RE.sub(" ", arg_text))
+    if not t:
+        return ArgRef("none", cast_type=cast_type)
     if _ANGLE_LABEL_RE.fullmatch(t):
         return ArgRef("none", cast_type=cast_type)
     if _is_literal(t) or _SIZEOF_RE.fullmatch(t):
